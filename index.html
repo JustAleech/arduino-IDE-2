@@ -1,0 +1,321 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Arduino Web IDE</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/codemirror.min.css">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/theme/material-darker.min.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/codemirror.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/mode/clike/clike.min.js"></script>
+<style>
+.CodeMirror{height:45vh;border:1px solid var(--line);font:13px ui-monospace,monospace}
+:root{--bg:#eef4f4;--pane:#fff;--ink:#10282c;--line:#b9cfd1;--teal:#00797f;color-scheme:light}
+@media(prefers-color-scheme:dark){:root{--bg:#0d1f23;--pane:#132c31;--ink:#dcecec;--line:#2d5157;--teal:#22a6ad;color-scheme:dark}}
+*{box-sizing:border-box}
+body{margin:0;padding:12px;background:var(--bg);color:var(--ink);font:15px system-ui,sans-serif;max-width:900px;margin:auto}
+h1{font-size:1.3rem;color:var(--teal);margin:0 0 8px}
+.row{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0;align-items:center}
+button,select,input,textarea,pre{font:inherit;color:var(--ink);background:var(--pane);border:1px solid var(--line);border-radius:4px;padding:8px}
+button.main{background:var(--teal);color:#fff;border-color:var(--teal)}
+button:disabled{opacity:.5}
+textarea,pre{width:100%;font:13px ui-monospace,monospace}
+textarea{height:45vh;white-space:pre;tab-size:2}
+pre{height:22vh;overflow:auto;white-space:pre-wrap;margin:0}
+.grow{flex:1;min-width:160px}
+</style>
+</head>
+<body>
+<h1>Arduino Web IDE</h1>
+<div class="row">
+  <select id="board" aria-label="Board">
+    <option value="arduino:avr:uno,115200">Uno</option>
+    <option value="arduino:avr:nano,115200">Nano</option>
+    <option value="arduino:avr:nano:cpu=atmega328old,57600">Nano (old bootloader)</option>
+    <option value="esp32:esp32:esp32,115200">ESP32 Dev Module</option>
+  </select>
+  <select id="mode" aria-label="Connection">
+    <option value="serial">Web Serial (computer)</option>
+    <option value="usb">WebUSB CH340 (Android)</option>
+  </select>
+  <label>Open .ino, .hex or .bin <input type="file" id="file" accept=".ino,.hex,.bin,.txt"></label>
+</div>
+<textarea id="code" spellcheck="false" aria-label="Sketch">#ifndef LED_BUILTIN
+#define LED_BUILTIN 2
+#endif
+
+void setup() {
+  pinMode(LED_BUILTIN, OUTPUT);
+  Serial.begin(9600);
+}
+
+void loop() {
+  digitalWrite(LED_BUILTIN, HIGH);
+  delay(500);
+  digitalWrite(LED_BUILTIN, LOW);
+  delay(500);
+  Serial.println("Hello");
+}
+</textarea>
+<div class="row">
+  <input id="query" class="grow" placeholder="Search libraries, e.g. Servo">
+  <button id="find">Search</button>
+  <select id="libs" class="grow" aria-label="Libraries"></select>
+  <button id="add">Install and include</button>
+</div>
+<div class="row">
+  <label>Import library .zip <input type="file" id="zip" accept=".zip"></label>
+</div>
+<div class="row">
+  <input id="server" class="grow" placeholder="Compile server URL" value="http://localhost:8080">
+  <button class="main" id="run">Compile and upload</button>
+  <button id="hexBtn" disabled>Upload opened firmware</button>
+  <button id="save">Save .ino</button>
+</div>
+<div class="row">
+  <button id="mon">Start serial monitor (9600)</button>
+  <input id="msg" class="grow" placeholder="Message to board">
+  <button id="send">Send</button>
+</div>
+<pre id="log" aria-live="polite"></pre>
+
+<script>
+const $=id=>document.getElementById(id);
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+const log=(t,nl='\n')=>{$('log').textContent=($('log').textContent+t+nl).slice(-8000);$('log').scrollTop=1e9};
+const ed=CodeMirror.fromTextArea($('code'),{mode:'text/x-c++src',lineNumbers:true,indentUnit:2,
+  theme:matchMedia('(prefers-color-scheme: dark)').matches?'material-darker':'default'});
+let link=null, hexText=null, monitoring=false;
+
+if(/Android/.test(navigator.userAgent)) $('mode').value='usb';
+
+// Both links expose: write, signals, close, and push received bytes into buf
+async function openSerial(baud){
+  if(!navigator.serial) throw Error('Web Serial is not available. Try WebUSB or Chrome/Edge.');
+  const port=await navigator.serial.requestPort();
+  await port.open({baudRate:baud});
+  const reader=port.readable.getReader(), writer=port.writable.getWriter();
+  const l={buf:[],
+    write:d=>writer.write(new Uint8Array(d)),
+    signals:on=>port.setSignals({dataTerminalReady:on,requestToSend:on}),
+    close:async()=>{await reader.cancel();reader.releaseLock();writer.releaseLock();await port.close()}};
+  (async()=>{try{for(;;){const{value,done}=await reader.read();if(done)break;l.buf.push(...value)}}catch(e){}})();
+  return l;
+}
+
+async function openUsb(baud,dev){
+  if(!navigator.usb) throw Error('WebUSB is not available. Use Chrome.');
+  dev??=await navigator.usb.requestDevice({filters:[{vendorId:0x1a86}]});
+  await dev.open();
+  if(!dev.configuration) await dev.selectConfiguration(1);
+  await dev.claimInterface(0);
+  const eps=dev.configuration.interfaces[0].alternate.endpoints;
+  const ep=dir=>eps.find(e=>e.type==='bulk'&&e.direction===dir).endpointNumber;
+  const IN=ep('in'), OUT=ep('out');
+  const ctl=(request,value,index=0)=>dev.controlTransferOut({requestType:'vendor',recipient:'device',request,value,index});
+  let factor=Math.floor(1532620800/baud), div=3;
+  while(factor>0xfff0&&div){factor>>=3;div--}
+  factor=0x10000-factor;
+  await ctl(0xA1,0);
+  await ctl(0x9A,0x1312,(factor&0xff00)|div|0x80);
+  await ctl(0x9A,0x0f2c,factor&0xff);
+  await ctl(0x9A,0x2518,0x00c3); // 8N1
+  let open=true;
+  const l={buf:[],
+    write:d=>dev.transferOut(OUT,new Uint8Array(d)),
+    signals:(dtr,rts=dtr)=>ctl(0xA4,~((dtr?0x20:0)|(rts?0x40:0))&0xffff),
+    close:async()=>{open=false;await dev.close()}};
+  (async()=>{try{while(open){const r=await dev.transferIn(IN,64);if(r.data)l.buf.push(...new Uint8Array(r.data.buffer))}}catch(e){}})();
+  return l;
+}
+
+// Makes the CH340 WebUSB link look like a Web Serial port for esptool-js
+async function usbPort(){
+  const dev=await navigator.usb.requestDevice({filters:[{vendorId:0x1a86}]});
+  let l, on, dtr=false, rts=false;
+  return {
+    getInfo:()=>({usbVendorId:dev.vendorId,usbProductId:dev.productId}),
+    async open({baudRate}){
+      l=await openUsb(baudRate,dev);on=true;
+      this.readable=new ReadableStream({
+        async pull(c){while(on&&!l.buf.length)await sleep(2);if(on)c.enqueue(new Uint8Array(l.buf.splice(0)))},
+        cancel(){on=false}});
+      this.writable=new WritableStream({write:async d=>{await l.write(d)}});
+    },
+    async setSignals(s){dtr=s.dataTerminalReady??dtr;rts=s.requestToSend??rts;await l.signals(dtr,rts)},
+    async close(){on=false;await l.close()}
+  };
+}
+
+async function uploadEsp(bin){
+  await disconnect();
+  const usb=$('mode').value==='usb';
+  if(!(usb?navigator.usb:navigator.serial)) throw Error('This connection is not available in this browser');
+  const port=usb?await usbPort():await navigator.serial.requestPort();
+  const{ESPLoader,Transport}=await import('https://cdn.jsdelivr.net/npm/esptool-js@0.5.4/bundle.js');
+  const transport=new Transport(port,false);
+  const loader=new ESPLoader({transport,baudrate:115200,romBaudrate:115200,
+    terminal:{clean(){},write:t=>log(t,''),writeLine:t=>log(t)}});
+  try{
+    await loader.main();
+    if(loader.chip.CHIP_NAME!=='ESP32') throw Error('Only the classic ESP32 is supported');
+    let data='';
+    for(let i=0;i<bin.length;i+=8192) data+=String.fromCharCode(...bin.subarray(i,i+8192));
+    await loader.writeFlash({fileArray:[{data,address:0}],flashSize:'keep',flashMode:'keep',flashFreq:'keep',
+      eraseAll:false,compress:true,reportProgress:(i,n,t)=>{if(n===t)log('Upload complete')}});
+    await loader.after();
+    log('Done.');
+  } finally { await transport.disconnect() }
+}
+
+const isEsp=()=>$('board').value.startsWith('esp32');
+function flash(fw){
+  if(isEsp()!==(typeof fw!=='string')) throw Error('Firmware type does not match the selected board');
+  return isEsp()?uploadEsp(fw):upload(fw);
+}
+
+const open=baud=>$('mode').value==='usb'?openUsb(baud):openSerial(baud);
+async function disconnect(){monitoring=false;if(link){const l=link;link=null;await l.close()}$('mon').textContent='Start serial monitor (9600)'}
+
+async function read(n,ms=1000){
+  const end=Date.now()+ms;
+  while(link.buf.length<n){if(Date.now()>end)throw Error('The board did not respond');await sleep(2)}
+  return link.buf.splice(0,n);
+}
+async function cmd(bytes,n=0){
+  await link.write([...bytes,0x20]);
+  const r=await read(n+2);
+  if(r[0]!==0x14||r[n+1]!==0x10) throw Error('Bad reply from bootloader');
+  return r.slice(1,n+1);
+}
+
+function parseHex(text){
+  const data=[];
+  for(const line of text.split(/\r?\n/)){
+    if(!line.startsWith(':'))continue;
+    const b=line.slice(1).match(/../g).map(h=>parseInt(h,16));
+    if(b.reduce((a,c)=>a+c,0)&255) throw Error('The .hex file is damaged');
+    if(b[3]===0){const at=(b[1]<<8)|b[2];for(let i=0;i<b[0];i++)data[at+i]=b[4+i]}
+  }
+  if(!data.length) throw Error('No program data in the .hex file');
+  if(data.length>32256) throw Error('Program is too large or includes a bootloader');
+  return Array.from(data,v=>v??0xff);
+}
+
+async function upload(hex){
+  const data=parseHex(hex), baud=+$('board').value.split(',')[1];
+  await disconnect();
+  link=await open(baud);
+  try{
+    await link.signals(false);await sleep(100);
+    await link.signals(true);await sleep(80);
+    let ok=false;
+    for(let i=0;i<8&&!ok;i++){link.buf.length=0;try{await cmd([0x30]);ok=true}catch(e){}}
+    if(!ok) throw Error('No bootloader found. Check the board choice and cable.');
+    await sleep(50);link.buf.length=0;
+    const sig=await cmd([0x75],3);
+    if(sig[0]!==0x1e||sig[1]!==0x95) throw Error('This is not an ATmega328P board');
+    await cmd([0x50]);
+    for(let at=0;at<data.length;at+=128){
+      const page=data.slice(at,at+128), w=at>>1, len=page.length;
+      await cmd([0x55,w&255,w>>8]);
+      await cmd([0x64,0,len,0x46,...page]);
+      await cmd([0x55,w&255,w>>8]);
+      const back=await cmd([0x74,0,len,0x46],len);
+      if(back.some((v,i)=>v!==page[i])) throw Error('Verification failed');
+      log(`Uploaded ${Math.round((at+len)/data.length*100)}%`);
+    }
+    await cmd([0x51]);
+    log(`Done. ${data.length} bytes written.`);
+  } finally { await disconnect() }
+}
+
+async function compile(){
+  log('Compiling...');
+  const res=await fetch($('server').value.replace(/\/$/,'')+'/compile',{method:'POST',
+    body:JSON.stringify({code:ed.getValue(),fqbn:$('board').value.split(',')[0]})});
+  const out=await res.json();
+  if(out.installed?.length) log('Installed automatically: '+out.installed.join(', '));
+  if(out.bin) return Uint8Array.from(atob(out.bin),c=>c.charCodeAt(0));
+  if(!out.hex) throw Error(out.error||'Compile failed');
+  return out.hex;
+}
+
+// The port picker needs a fresh tap, so compiling and uploading are two taps
+let built=null;
+const guard=fn=>async()=>{
+  const busy=['run','hexBtn','mon','add','board','mode'];
+  busy.forEach(i=>$(i).disabled=true);
+  try{await fn()}catch(e){log('Error: '+e.message)}
+  busy.forEach(i=>$(i).disabled=false);
+  $('hexBtn').disabled=!hexText;
+};
+const reset=()=>{built=null;$('run').textContent='Compile and upload'};
+$('run').onclick=guard(async()=>{
+  if(built){const h=built;reset();await flash(h)}
+  else{built=await compile();$('run').textContent='Upload compiled sketch';log('Compiled. Tap "Upload compiled sketch".')}
+});
+ed.on('change',reset);$('board').onchange=reset;
+
+async function library(body){
+  const res=await fetch($('server').value.replace(/\/$/,'')+'/libs',{method:'POST',body:JSON.stringify(body)});
+  const out=await res.json();
+  if(out.error) throw Error(out.error);
+  return out;
+}
+$('find').onclick=async()=>{
+  try{
+    log('Searching...');
+    const{libs}=await library({action:'search',name:$('query').value});
+    $('libs').replaceChildren(...libs.map(l=>new Option(`${l.name} ${l.version}`,l.name)));
+    log(libs.length+' libraries found');
+  }catch(e){log('Error: '+e.message)}
+};
+$('add').onclick=async()=>{
+  const name=$('libs').value;
+  if(!name) return log('Search for a library first.');
+  try{
+    log('Installing '+name+'...');
+    const{includes}=await library({action:'install',name});
+    ed.setValue(includes.map(h=>`#include <${h}>\n`).join('')+ed.getValue());
+    log('Installed '+name);
+  }catch(e){log('Error: '+e.message)}
+};
+$('hexBtn').onclick=guard(()=>flash(hexText));
+
+$('zip').onchange=async e=>{
+  const f=e.target.files[0];if(!f)return;
+  e.target.value='';
+  try{
+    if(f.size>10e6) throw Error('The ZIP must be under 10 MB');
+    log('Importing '+f.name+'...');
+    const data=await new Promise((ok,no)=>{const r=new FileReader();r.onload=()=>ok(r.result.split(',')[1]);r.onerror=no;r.readAsDataURL(f)});
+    const{includes}=await library({action:'zip',data});
+    const lines=includes.map(h=>`#include <${h}>\n`).filter(x=>!ed.getValue().includes(x.trim()));
+    ed.setValue(lines.join('')+ed.getValue());
+    log('Imported '+f.name);
+  }catch(err){log('Error: '+err.message)}
+};
+$('file').onchange=async e=>{
+  const f=e.target.files[0];if(!f)return;
+  e.target.value='';
+  const t=f.name.endsWith('.bin')?new Uint8Array(await f.arrayBuffer()):await f.text();
+  if(/\.(hex|bin)$/.test(f.name)){hexText=t;$('hexBtn').disabled=false}else{ed.setValue(t)}
+  log('Opened '+f.name);
+};
+$('save').onclick=()=>{
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(new Blob([ed.getValue()]));a.download='sketch.ino';a.click();
+};
+$('mon').onclick=async()=>{
+  try{
+    if(monitoring) return await disconnect();
+    link=await open(9600);monitoring=true;$('mon').textContent='Stop serial monitor';
+    const dec=new TextDecoder();
+    while(monitoring&&link){if(link.buf.length)log(dec.decode(new Uint8Array(link.buf.splice(0)),{stream:true}),'');await sleep(100)}
+  }catch(e){log('Error: '+e.message)}
+};
+$('send').onclick=()=>link?link.write([...new TextEncoder().encode($('msg').value+'\n')]):log('Start the serial monitor first.');
+</script>
+</body>
+</html>
